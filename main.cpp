@@ -11,15 +11,29 @@ concept Numeric = std::is_arithmetic_v<T>;
 template <typename T>
 concept FastInteger = std::is_integral_v<T>;
 
+enum class eErrorCode {
+    None,
+    EndOfBuffer,
+    NullMandatoryField,
+    Malformed
+};
+
+struct ResultState {
+    const char* ptr;
+    eErrorCode error = eErrorCode::None;
+
+    bool ok() const { return error == eErrorCode::None; }
+};
+
 template <typename T>
 struct DecodeResult {
     T value;
-    const char* next;
+    ResultState state;
 };
 
 template <>
 struct DecodeResult<void> {
-    const char* next;
+    ResultState state;
 };
 
 namespace detail {
@@ -31,52 +45,66 @@ namespace detail {
 
 template <FastInteger T>
     requires std::is_unsigned_v<T>
-[[nodiscard]] inline DecodeResult<T> decode_uint(const char* ptr)
+[[nodiscard]] inline DecodeResult<T> decode_uint(const char* ptr, const char* end_ptr)
 {
     T value {};
     while (true) {
+        if (ptr >= end_ptr) [[unlikely]]
+            return { {}, { ptr, eErrorCode::EndOfBuffer } };
+
         uint8_t byte = detail::get_byte(ptr);
         value = (value << 7) | (byte & 0x7F);
         ptr++;
         if (byte & 0x80)
             break;
     }
-    return { value, ptr };
+    return { value, { ptr, eErrorCode::None } };
 }
 
 template <FastInteger T>
     requires std::is_signed_v<T>
-[[nodiscard]] inline DecodeResult<T> decode_int(const char* ptr)
+[[nodiscard]] inline DecodeResult<T> decode_int(const char* ptr, const char* end_ptr)
 {
     using UT = std::make_unsigned_t<T>;
     UT raw_value {};
 
+    if (ptr >= end_ptr) [[unlikely]]
+        return { {}, { ptr, eErrorCode::EndOfBuffer } };
+
     bool is_negative = detail::get_byte(ptr) & 0x40;
     int shift_accum = 0;
+
     while (true) {
+        if (ptr >= end_ptr) [[unlikely]]
+            return { {}, { ptr, eErrorCode::EndOfBuffer } };
+
         uint8_t byte = detail::get_byte(ptr);
         raw_value = (raw_value << 7) | (byte & 0x7F);
         shift_accum += 7;
         ptr++;
+
         if (byte & 0x80)
             break;
-    };
+    }
 
     T result {};
+
     if (is_negative && shift_accum < sizeof(T) * 8) {
-        // sign extension
         const T mask = (~static_cast<T>(0)) << shift_accum;
         result = static_cast<T>(raw_value | static_cast<UT>(mask));
     } else {
         result = static_cast<T>(raw_value);
     }
-    return { result, ptr };
+    return { result, { ptr, eErrorCode::None } };
 }
 
 template <typename OutputIt>
-[[nodiscard]] inline DecodeResult<void> decode_string(const char* ptr, OutputIt output)
+[[nodiscard]] inline DecodeResult<void> decode_string(const char* ptr, const char* end_ptr, OutputIt output)
 {
     while (true) {
+        if (ptr >= end_ptr) [[unlikely]]
+            return { ptr, eErrorCode::EndOfBuffer };
+
         uint8_t byte = detail::get_byte(ptr);
         *output = static_cast<char>(byte & 0x7F);
         ++output;
@@ -84,15 +112,15 @@ template <typename OutputIt>
         if (byte & 0x80)
             break;
     };
-    return { ptr };
+    return { ptr, eErrorCode::None };
 }
 
 template <FastInteger T>
     requires std::is_unsigned_v<T>
 [[nodiscard]]
-inline DecodeResult<std::optional<T>> decode_nullable_uint(const char* ptr)
+inline DecodeResult<std::optional<T>> decode_nullable_uint(const char* ptr, const char* end_ptr)
 {
-    auto [raw_val, next_ptr] = decode_uint<T>(ptr);
+    auto [raw_val, next_ptr] = decode_uint<T>(ptr, end_ptr);
     if (raw_val == 0)
         return { std::nullopt, next_ptr };
     return { static_cast<T>(raw_val - 1), next_ptr };
@@ -101,44 +129,46 @@ inline DecodeResult<std::optional<T>> decode_nullable_uint(const char* ptr)
 template <FastInteger T>
     requires std::is_signed_v<T>
 [[nodiscard]]
-inline DecodeResult<std::optional<T>> decode_nullable_int(const char* ptr)
+inline DecodeResult<std::optional<T>> decode_nullable_int(const char* ptr, const char* end_ptr)
 {
-    auto [raw_val, next_ptr] = decode_int<T>(ptr);
+    auto [raw_val, state] = decode_int<T>(ptr, end_ptr);
+    if (!state.ok())
+        return { std::nullopt, state };
     if (raw_val == 0)
-        return { std::nullopt, next_ptr };
-    return { static_cast<T>(raw_val - 1), next_ptr };
+        return { std::nullopt, state };
+    return { static_cast<T>(raw_val - 1), state };
 }
 
 template <typename T>
-static auto decode_numeric(const char* ptr)
+static auto decode_numeric(const char* ptr, const char* end_ptr)
 {
     if constexpr (std::is_unsigned_v<T>)
-        return decode_uint<T>(ptr);
+        return decode_uint<T>(ptr, end_ptr);
     else
-        return decode_int<T>(ptr);
+        return decode_int<T>(ptr, end_ptr);
 }
 
 template <typename T>
-static auto decode_nullable_numeric(const char* ptr)
+static auto decode_nullable_numeric(const char* ptr, const char* end_ptr)
 {
     if constexpr (std::is_unsigned_v<T>)
-        return decode_nullable_uint<T>(ptr);
+        return decode_nullable_uint<T>(ptr, end_ptr);
     else
-        return decode_nullable_int<T>(ptr);
+        return decode_nullable_int<T>(ptr, end_ptr);
 }
 
 template <typename OutputIt>
 [[nodiscard]]
-inline DecodeResult<void> decode_nullable_string(const char* ptr, OutputIt out, bool& is_null)
+inline DecodeResult<void> decode_nullable_string(const char* ptr, const char* end_ptr, OutputIt out, bool& is_null)
 {
     uint8_t first_byte = detail::get_byte(ptr);
     if (first_byte == 0x80) {
         is_null = true;
-        return { ptr + 1 };
+        return { ptr + 1, eErrorCode::None };
     }
 
     is_null = false;
-    return decode_string(ptr, out);
+    return decode_string(ptr, end_ptr, out);
 }
 
 class PresenceMap {
@@ -147,19 +177,24 @@ private:
     int bits_remaining_ = 0;
 
 public:
-    const char* read(const char* ptr)
+    ResultState read(const char* ptr, const char* end)
     {
-        uint64_t value {};
+        bits_ = 0;
+        bits_remaining_ = 0;
+
         while (true) {
+            if (ptr >= end) [[unlikely]]
+                return { ptr, eErrorCode::EndOfBuffer };
+
             uint8_t byte = detail::get_byte(ptr);
-            value = (value << 7) | (byte & 0x7F);
-            ptr++;
+            bits_ = (bits_ << 7) | (byte & 0x7F);
             bits_remaining_ += 7;
+            ptr++;
+
             if (byte & 0x80)
                 break;
         }
-        bits_ = value;
-        return ptr;
+        return { ptr, eErrorCode::None };
     }
 
     bool next()
@@ -169,26 +204,6 @@ public:
         bits_remaining_--;
         return (bits_ >> bits_remaining_) & 1;
     }
-
-    bool test()
-    {
-        uint8_t test_value = 0b10010001;
-        PresenceMap pmap;
-        pmap.read(reinterpret_cast<const char*>(&test_value));
-        bool answers[8] = {};
-        for (int i = 0; i < 8; i++) {
-            answers[i] = pmap.next();
-            std::cout << answers[i];
-        }
-        std::cout << std::endl;
-        return !answers[0]
-            && !answers[1]
-            && answers[2]
-            && !answers[3]
-            && !answers[4]
-            && !answers[5]
-            && answers[6];
-    }
 };
 
 namespace meta {
@@ -197,7 +212,7 @@ namespace meta {
         char buf[N + 1] {};
         consteval FixedString(const char (&str)[N + 1])
         {
-            for (size_t i = 0; i < N; ++i)
+            for (size_t i = 0; i < N; i++)
                 buf[i] = str[i];
             buf[N] = '\0';
         }
@@ -389,11 +404,18 @@ template <typename TemplateT>
 struct MessageDecoder;
 
 template <typename MetaTuple, typename ValTuple, typename DictTuple, size_t... Is>
-static void parse_segment_impl(PresenceMap& pmap, const char*& ptr, ValTuple& values, DictTuple& dict, std::index_sequence<Is...>);
+static ResultState parse_segment_impl(PresenceMap& pmap,
+    const char*& ptr,
+    const char* end_ptr,
+    ValTuple& values,
+    DictTuple& dict,
+    std::index_sequence<Is...>);
+
 template <typename FieldT, typename ValT>
-static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, const char*& ptr)
+static ResultState decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, const char*& ptr, const char* end_ptr)
 {
-    std::cout << "Decoding Field: " << FieldT::name.view() << " -> "; // Debug off
+    if (ptr >= end_ptr) [[unlikely]]
+        return { ptr, eErrorCode::EndOfBuffer };
 
     if constexpr (std::is_same_v<typename FieldT::Tag, meta::TypeDecimal>) {
         // === DECIMAL ===
@@ -404,9 +426,7 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
         int64_t mantissa = 0;
         bool exp_present = true;
 
-        // --- 1. Exponent ---
         if constexpr (ExpOp == meta::Operator::Constant) {
-            // Constant (Simplified)
             if constexpr (FieldT::is_optional)
                 exponent = dict_ref.value_or(meta::FastDecimal { 0, 0 }).exponent;
             else
@@ -419,7 +439,6 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
                 take = pmap.next();
 
             if (!take) {
-                // FIX: Проверка на optional перед доступом к словарю
                 if constexpr (FieldT::is_optional)
                     exponent = dict_ref.value_or(meta::FastDecimal { 0, 0 }).exponent;
                 else
@@ -430,23 +449,24 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
 
         if (exp_present) {
             if constexpr (FieldT::is_optional) {
-                auto res = decode_nullable_int<int32_t>(ptr);
+                auto res = decode_nullable_int<int32_t>(ptr, end_ptr);
+                if (!res.state.ok())
+                    return res.state;
                 if (!res.value.has_value()) {
                     value_ref = std::nullopt;
-                    ptr = res.next;
+                    ptr = res.state.ptr;
                     dict_ref = std::nullopt;
-                    return;
+                    return { ptr, eErrorCode::None };
                 }
                 exponent = *res.value;
-                ptr = res.next;
+                ptr = res.state.ptr;
             } else {
-                auto res = decode_int<int32_t>(ptr);
+                auto res = decode_int<int32_t>(ptr, end_ptr);
                 exponent = res.value;
-                ptr = res.next;
+                ptr = res.state.ptr;
             }
 
             if constexpr (ExpOp == meta::Operator::Delta) {
-                // FIX: Проверка на optional для Delta Exponent
                 int32_t prev = 0;
                 if constexpr (FieldT::is_optional)
                     prev = dict_ref.value_or(meta::FastDecimal { 0, 0 }).exponent;
@@ -471,9 +491,9 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
         }
 
         if (mant_present) {
-            auto res = decode_int<int64_t>(ptr);
+            auto res = decode_int<int64_t>(ptr, end_ptr);
             int64_t raw_mant = res.value;
-            ptr = res.next;
+            ptr = res.state.ptr;
 
             if constexpr (MantOp == meta::Operator::Delta) {
                 // FIX: Проверка на optional для Mantissa Delta
@@ -494,27 +514,37 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
         value_ref = result;
         dict_ref = result;
 
+        return { ptr, eErrorCode::None };
+
     } else if constexpr (std::is_same_v<typename FieldT::Tag, meta::TypeSequence>) {
         // === SEQUENCE ===
         using LengthT = typename FieldT::LengthField;
-        auto [length_val, new_ptr] = decode_numeric<size_t>(ptr);
-        ptr = new_ptr;
-
-        // Debug
-        // std::cout << "SeqLen: " << length_val << std::endl;
+        auto [length_val, state] = decode_uint<size_t>(ptr, end_ptr);
+        if (!state.ok())
+            return state;
+        ptr = state.ptr;
 
         value_ref.resize(length_val);
+
         using RowMetaTuple = typename FieldT::ItemsTuple;
         constexpr auto row_indices = std::make_index_sequence<std::tuple_size_v<RowMetaTuple>> {};
-        using RowValTuple = typename ValT::value_type;
-        RowValTuple row_dictionary {};
+        using RowDictTuple = typename ValT::value_type;
+        RowDictTuple row_dict {};
 
-        for (size_t i = 0; i < length_val; ++i) {
+        for (size_t i = 0; i < length_val; i++) {
             PresenceMap row_pmap;
-            ptr = row_pmap.read(ptr);
+            auto state = row_pmap.read(ptr, end_ptr);
+            if (!state.ok())
+                return state;
+            ptr = state.ptr;
             auto& row_tuple = value_ref[i];
-            parse_segment_impl<RowMetaTuple>(row_pmap, ptr, row_tuple, row_dictionary, row_indices);
+            state = parse_segment_impl<RowMetaTuple>(row_pmap, ptr, end_ptr, row_tuple, row_dict, row_indices);
+            if (!state.ok())
+                return state;
+            ptr = state.ptr;
         }
+
+        return { ptr, eErrorCode::None };
 
     } else if constexpr (std::is_same_v<typename FieldT::Tag, meta::TypeString>) {
         // === STRING ===
@@ -526,14 +556,14 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
                 if constexpr (FieldT::is_optional) {
                     bool is_null = false;
                     std::string temp;
-                    auto res = decode_nullable_string(ptr, std::back_inserter(temp), is_null);
+                    auto res = decode_nullable_string(ptr, end_ptr, std::back_inserter(temp), is_null);
                     if (is_null)
                         value_ref = std::nullopt;
                     else
                         value_ref = std::move(temp);
-                    ptr = res.next;
+                    ptr = res.state.ptr;
                 } else {
-                    ptr = decode_string(ptr, std::back_inserter(value_ref)).next;
+                    ptr = decode_string(ptr, end_ptr, std::back_inserter(value_ref)).next;
                 }
                 dict_ref = value_ref;
             } else {
@@ -543,17 +573,23 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
             if constexpr (FieldT::is_optional) {
                 bool is_null = false;
                 std::string temp;
-                auto res = decode_nullable_string(ptr, std::back_inserter(temp), is_null);
+                auto res = decode_nullable_string(ptr, end_ptr, std::back_inserter(temp), is_null);
                 if (is_null)
                     value_ref = std::nullopt;
                 else
                     value_ref = temp;
-                ptr = res.next;
+                ptr = res.state.ptr;
                 dict_ref = temp;
             } else {
-                ptr = decode_string(ptr, std::back_inserter(value_ref)).next;
+                auto res = decode_string(ptr, end_ptr, std::back_inserter(value_ref));
+                if (!res.state.ok())
+                    return res.state;
+                ptr = res.state.ptr;
             }
         }
+
+        return { ptr, eErrorCode::None };
+
     } else if constexpr (std::is_integral_v<typename meta::FieldToCppType<FieldT>::RawType>) {
         // === INT/UINT ===
         using ValType = typename meta::FieldToCppType<FieldT>::RawType;
@@ -561,8 +597,10 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
 
         if constexpr (FieldT::op == meta::Operator::Delta) {
             if constexpr (FieldT::is_optional) {
-                auto [delta_opt, new_ptr] = decode_nullable_numeric<DeltaType>(ptr);
-                ptr = new_ptr;
+                auto [delta_opt, state] = decode_nullable_numeric<DeltaType>(ptr, end_ptr);
+                if (!state.ok())
+                    return state;
+                ptr = state.ptr;
                 auto& prev_opt = dict_ref;
                 if (!delta_opt.has_value()) {
                     prev_opt = std::nullopt;
@@ -574,8 +612,10 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
                     value_ref = base;
                 }
             } else {
-                auto [delta, new_ptr] = decode_int<DeltaType>(ptr);
-                ptr = new_ptr;
+                auto [delta, state] = decode_int<DeltaType>(ptr, end_ptr);
+                if (!state.ok())
+                    return state;
+                ptr = state.ptr;
                 auto& prev_value = dict_ref;
                 prev_value += delta;
                 value_ref = prev_value;
@@ -586,13 +626,17 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
                 take = pmap.next();
             if (take) {
                 if constexpr (FieldT::is_optional) {
-                    auto res = decode_nullable_uint<ValType>(ptr);
-                    value_ref = res.value;
-                    ptr = res.next;
+                    auto [value, state] = decode_nullable_uint<ValType>(ptr, end_ptr);
+                    if (!state.ok())
+                        return state;
+                    value_ref = value;
+                    ptr = state.ptr;
                 } else {
-                    auto res = decode_uint<ValType>(ptr);
-                    value_ref = res.value;
-                    ptr = res.next;
+                    auto [value, state] = decode_uint<ValType>(ptr, end_ptr);
+                    if (!state.ok())
+                        return state;
+                    value_ref = value;
+                    ptr = state.ptr;
                 }
                 dict_ref = value_ref;
             } else {
@@ -600,56 +644,71 @@ static void decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_ref, con
             }
         } else {
             if constexpr (FieldT::is_optional) {
-                auto res = decode_nullable_numeric<ValType>(ptr);
-                value_ref = res.value;
-                ptr = res.next;
+                auto [value, state] = decode_nullable_numeric<ValType>(ptr, end_ptr);
+                if (!state.ok())
+                    return state;
+                value_ref = value;
+                ptr = state.ptr;
             } else {
-                auto res = decode_numeric<ValType>(ptr);
-                value_ref = res.value;
-                ptr = res.next;
+                auto [value, state] = decode_numeric<ValType>(ptr, end_ptr);
+                if (!state.ok())
+                    return state;
+                value_ref = value;
+                ptr = state.ptr;
             }
         }
-    }
 
-    // === БЕЗОПАСНЫЙ ВЫВОД ===
-    if constexpr (!std::is_same_v<typename FieldT::Tag, meta::TypeSequence>) {
-        std::cout << "Field: " << FieldT::name.view() << " = ";
-        if constexpr (FieldT::is_optional) {
-            if (value_ref)
-                std::cout << *value_ref;
-            else
-                std::cout << "NULL";
-        } else {
-            std::cout << value_ref;
-        }
-        std::cout << std::endl;
+        return { ptr, eErrorCode::None };
     }
 }
 
 template <typename MetaTuple, typename ValTuple, typename DictTuple, size_t... Is>
-static void parse_segment_impl(PresenceMap& pmap, const char*& ptr, ValTuple& values, DictTuple& dict, std::index_sequence<Is...>)
+static ResultState parse_segment_impl(PresenceMap& pmap, const char*& ptr,
+    const char* end_ptr,
+    ValTuple& values, DictTuple& dict, std::index_sequence<Is...>)
 {
-    (decode_field<std::tuple_element_t<Is, MetaTuple>>(
-         pmap,
-         std::get<Is>(values),
-         std::get<Is>(dict),
-         ptr),
-        ...);
+    ResultState state { ptr, eErrorCode::None };
+    ((
+         state = decode_field<std::tuple_element_t<Is, MetaTuple>>(
+             pmap,
+             std::get<Is>(values),
+             std::get<Is>(dict),
+             ptr,
+             end_ptr),
+         state.ok())
+        && ...);
+    return state;
 }
+
+template <typename TemplateT>
+struct DecoderContext {
+    using DictionaryTuple = typename MessageDecoder<TemplateT>::ValuesTuple;
+
+    DictionaryTuple dictionary {};
+
+    void reset()
+    {
+        dictionary = {};
+    }
+};
 
 template <uint32_t Id, typename... Fields>
 struct MessageDecoder<meta::MessageTemplate<Id, Fields...>> {
+    using TemplateType = meta::MessageTemplate<Id, Fields...>;
     using MetaTuple = std::tuple<Fields...>;
     using ValuesTuple = std::tuple<typename meta::FieldToCppType<Fields>::type...>;
+    using Context = DecoderContext<TemplateType>;
 
-    static DecodeResult<ValuesTuple> parse(const char* ptr)
+    static DecodeResult<ValuesTuple> parse(const char* ptr, const char* end_ptr, Context& ctx)
     {
         ValuesTuple values;
-        ValuesTuple dictionary;
         PresenceMap pmap;
-        ptr = pmap.read(ptr);
+        auto state = pmap.read(ptr, end_ptr);
+        if (!state.ok())
+            return { values, { state } };
+        ptr = state.ptr;
         auto indices = std::make_index_sequence<sizeof...(Fields)> {};
-        parse_segment_impl<MetaTuple>(pmap, ptr, values, dictionary, indices);
+        parse_segment_impl<MetaTuple>(pmap, ptr, end_ptr, values, ctx.dictionary, indices);
         return { values, ptr };
     }
 };
@@ -666,6 +725,7 @@ int main()
             UInt32<"NoEntries">,
             Decimal<"Price", Operator::None, Operator::Copy, Operator::Delta, false>,
             Int32<"Size", Operator::Delta>>>;
+
     std::vector<char> buffer = {
         (char)0x80, // Msg PMap
 
@@ -691,7 +751,8 @@ int main()
     const char* ptr = buffer.data();
 
     std::cout << "--- Parsing MDFeed with Sequence ---" << std::endl;
-    auto result = fast::MessageDecoder<MDFeed>::parse(ptr);
+    typename fast::MessageDecoder<MDFeed>::Context ctx;
+    auto result = fast::MessageDecoder<MDFeed>::parse(ptr, ptr + buffer.size(), ctx);
     auto& t = result.value;
 
     std::cout << "Sender: " << std::get<0>(t) << std::endl;
@@ -699,7 +760,7 @@ int main()
     auto& entries = std::get<1>(t);
     std::cout << "Entries Count: " << entries.size() << std::endl;
 
-    for (size_t i = 0; i < entries.size(); ++i) {
+    for (size_t i = 0; i < entries.size(); i++) {
         std::cout << "  [" << i << "] Price: " << std::get<0>(entries[i])
                   << ", Size: " << std::get<1>(entries[i]) << std::endl;
     }
