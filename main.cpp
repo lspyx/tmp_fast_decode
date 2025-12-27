@@ -1,6 +1,7 @@
 #include <iostream>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace fast {
@@ -15,7 +16,8 @@ enum class eErrorCode {
     None,
     EndOfBuffer,
     NullMandatoryField,
-    Malformed
+    Malformed,
+    UnknownTemplateId
 };
 
 struct ResultState {
@@ -400,6 +402,7 @@ namespace meta {
         }
     };
 }
+
 template <typename TemplateT>
 struct MessageDecoder;
 
@@ -683,7 +686,6 @@ static ResultState parse_segment_impl(PresenceMap& pmap, const char*& ptr,
 template <typename TemplateT>
 struct DecoderContext {
     using DictionaryTuple = typename MessageDecoder<TemplateT>::ValuesTuple;
-
     DictionaryTuple dictionary {};
 
     void reset()
@@ -699,17 +701,89 @@ struct MessageDecoder<meta::MessageTemplate<Id, Fields...>> {
     using ValuesTuple = std::tuple<typename meta::FieldToCppType<Fields>::type...>;
     using Context = DecoderContext<TemplateType>;
 
-    static DecodeResult<ValuesTuple> parse(const char* ptr, const char* end_ptr, Context& ctx)
+    static DecodeResult<ValuesTuple> parse_body(PresenceMap& pmap, const char* ptr, const char* end_ptr, Context& ctx)
     {
         ValuesTuple values;
-        PresenceMap pmap;
-        auto state = pmap.read(ptr, end_ptr);
-        if (!state.ok())
-            return { values, { state } };
-        ptr = state.ptr;
         auto indices = std::make_index_sequence<sizeof...(Fields)> {};
         parse_segment_impl<MetaTuple>(pmap, ptr, end_ptr, values, ctx.dictionary, indices);
         return { values, ptr };
+    }
+};
+
+// Хелпер, чтобы достать ID из типа шаблона
+template <typename T>
+concept MessageType = requires {
+    { T::id } -> std::convertible_to<uint32_t>;
+};
+
+template <MessageType... Templates>
+struct Schema {
+    using ResultVariant = std::variant<typename MessageDecoder<Templates>::ValuesTuple...>;
+
+    struct Context {
+        std::tuple<typename MessageDecoder<Templates>::Context...> specific_contexts;
+
+        uint32_t last_template_id = 0;
+
+        void reset()
+        {
+            last_template_id = 0;
+            std::apply([](auto&... ctx) { (ctx.reset(), ...); }, specific_contexts);
+        }
+
+        template <typename T>
+        auto& get() { return std::get<typename MessageDecoder<T>::Context>(specific_contexts); }
+    };
+
+    static DecodeResult<ResultVariant> decode(const char* ptr, const char* end, Context& ctx)
+    {
+        PresenceMap pmap;
+        auto pmap_res = pmap.read(ptr, end);
+        if (!pmap_res.ok())
+            return { {}, { ptr, pmap_res.error } };
+        ptr = pmap_res.ptr;
+
+        uint32_t tid = ctx.last_template_id;
+        bool tid_present = pmap.next();
+
+        if (tid_present) {
+            auto tid_res = decode_uint<uint32_t>(ptr, end);
+            if (!tid_res.state.ok())
+                return { {}, tid_res.state };
+            tid = tid_res.value;
+            ptr = tid_res.state.ptr;
+            ctx.last_template_id = tid;
+        }
+
+        if (tid == 0) {
+            return { {}, { ptr, eErrorCode::UnknownTemplateId } };
+        }
+
+        // Magic Switch
+        ResultVariant result_value;
+        bool found = false;
+        ResultState final_state { ptr, eErrorCode::UnknownTemplateId };
+
+        ((
+             (tid == Templates::id) ? (
+                                          [&]() {
+                                              found = true;
+                                              auto& msg_ctx = ctx.template get<Templates>();
+                                              auto parse_res = MessageDecoder<Templates>::parse_body(pmap, ptr, end, msg_ctx);
+                                              final_state = parse_res.state;
+                                              if (final_state.ok()) {
+                                                  result_value = parse_res.value;
+                                              }
+                                          }(),
+                                          true)
+                                    : false)
+            || ...);
+
+        if (!found) {
+            return { {}, { ptr, eErrorCode::UnknownTemplateId } };
+        }
+
+        return { result_value, final_state };
     }
 };
 
@@ -726,44 +800,61 @@ int main()
             Decimal<"Price", Operator::None, Operator::Copy, Operator::Delta, false>,
             Int32<"Size", Operator::Delta>>>;
 
+    struct TestHandler {
+        void operator()(const fast::MessageDecoder<MDFeed>::ValuesTuple& t)
+        {
+            std::cout << "--- Parsing MDFeed with Sequence ---" << std::endl;
+            std::cout << "Sender: " << std::get<0>(t) << std::endl;
+
+            auto& entries = std::get<1>(t);
+            std::cout << "Entries Count: " << entries.size() << std::endl;
+
+            for (size_t i = 0; i < entries.size(); i++) {
+                std::cout << "  [" << i << "] Price: " << std::get<0>(entries[i])
+                          << ", Size: " << std::get<1>(entries[i]) << std::endl;
+            }
+        }
+    };
     std::vector<char> buffer = {
-        (char)0x80, // Msg PMap
+        // --- Message PMap ---
+        // Bit 0 = 1 (TID present)
+        // Остальные биты 0, Stop bit = 1 (0x80)
+        // 1000 0000 | 0100 0000 = 1100 0000
+        (char)0xC0,
 
-        (char)0xCD, // Sender "M"
+        // --- Template ID = 1 ---
+        // 0x01 | Stop bit (0x80)
+        (char)0x81,
 
-        (char)0x82, // Length = 2
+        // --- Sender "M" ---
+        (char)0xCD,
+
+        // --- Length = 2 ---
+        (char)0x82,
 
         // -- Row 1 --
-        (char)0xC0,
+        (char)0xC0, // PMap
         (char)0xFE, // Price Exp (-2)
-
-        // (char)0xE4, // БЫЛО: 100 -> интерпретируется как -28
-        (char)0xB2, // СТАЛО: 50 (0x32 | 0x80) -> интерпретируется как 50
-
+        (char)0xB2, // Mantissa: 50
         (char)0x85, // Size (5)
 
         // -- Row 2 --
-        (char)0x80,
-        (char)0x8A, // Price Mant Delta (+10). 50 + 10 = 60
-        (char)0x8A // Size (+10). 5 + 10 = 15
+        (char)0x80, // PMap
+        (char)0x8A, // Price Mant Delta (+10)
+        (char)0x8A // Size Delta (+10)
     };
 
     const char* ptr = buffer.data();
+    const char* end_ptr = buffer.data() + buffer.size();
 
-    std::cout << "--- Parsing MDFeed with Sequence ---" << std::endl;
-    typename fast::MessageDecoder<MDFeed>::Context ctx;
-    auto result = fast::MessageDecoder<MDFeed>::parse(ptr, ptr + buffer.size(), ctx);
-    auto& t = result.value;
-
-    std::cout << "Sender: " << std::get<0>(t) << std::endl;
-
-    auto& entries = std::get<1>(t);
-    std::cout << "Entries Count: " << entries.size() << std::endl;
-
-    for (size_t i = 0; i < entries.size(); i++) {
-        std::cout << "  [" << i << "] Price: " << std::get<0>(entries[i])
-                  << ", Size: " << std::get<1>(entries[i]) << std::endl;
+    using Decoder = fast::Schema<MDFeed>;
+    typename Decoder::Context ctx;
+    TestHandler handler;
+    auto [var, state] = Decoder::decode(ptr, end_ptr, ctx);
+    if (!state.ok()) {
+        std::cout << "Decoding Failed!" << std::endl;
+        return 1;
     }
-
+    std::visit(handler, var);
     return 0;
 }
