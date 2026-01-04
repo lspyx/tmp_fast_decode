@@ -173,6 +173,41 @@ inline DecodeResult<void> decode_nullable_string(const char* ptr, const char* en
     return decode_string(ptr, end_ptr, out);
 }
 
+[[nodiscard]] inline DecodeResult<std::vector<char>> decode_byte_vector(const char* ptr, const char* end_ptr)
+{
+    auto [len, state] = decode_uint<uint32_t>(ptr, end_ptr);
+    if (!state.ok())
+        return { {}, state };
+
+    ptr = state.ptr;
+
+    if (ptr + len > end_ptr) [[unlikely]]
+        return { {}, { ptr, eErrorCode::EndOfBuffer } };
+
+    std::vector<char> result(ptr, ptr + len);
+
+    return { result, { ptr + len, eErrorCode::None } };
+}
+
+[[nodiscard]] inline DecodeResult<std::optional<std::vector<char>>> decode_nullable_byte_vector(const char* ptr, const char* end_ptr)
+{
+    auto [len_opt, state] = decode_nullable_uint<uint32_t>(ptr, end_ptr);
+    if (!state.ok())
+        return { std::nullopt, state };
+
+    ptr = state.ptr;
+    if (!len_opt.has_value())
+        return { std::nullopt, { ptr, eErrorCode::None } };
+
+    uint32_t len = *len_opt;
+    if (ptr + len > end_ptr) [[unlikely]]
+        return { std::nullopt, { ptr, eErrorCode::EndOfBuffer } };
+
+    std::vector<char> result(ptr, ptr + len);
+
+    return { result, { ptr + len, eErrorCode::None } };
+}
+
 class PresenceMap {
 private:
     uint64_t bits_ = 0;
@@ -261,6 +296,7 @@ namespace meta {
     struct TypeString { };
     struct TypeSequence { };
     struct TypeDecimal { };
+    struct TypeByteVector { };
 
     template <
         FixedString Name,
@@ -345,6 +381,10 @@ namespace meta {
     struct TagToType<TypeDecimal> {
         using type = FastDecimal;
     };
+    template <>
+    struct TagToType<TypeByteVector> {
+        using type = std::vector<char>;
+    };
 
     template <typename FieldT>
     struct FieldToCppType {
@@ -396,6 +436,9 @@ namespace meta {
     template <FixedString Name, Operator Op = Operator::None, bool IsOpt = false>
     using String = Field<Name, TypeString, Op, IsOpt>;
 
+    template <FixedString Name, Operator Op = Operator::None, bool IsOpt = false>
+    using ByteVector = Field<Name, TypeByteVector, Op, IsOpt>;
+
     template <FixedString Name, Operator Op = Operator::None>
     using Int32Opt = Field<Name, TypeInt32, Op, true>;
 
@@ -404,6 +447,9 @@ namespace meta {
 
     template <FixedString Name, Operator Op = Operator::None>
     using StringOpt = Field<Name, TypeString, Op, true>;
+
+    template <FixedString Name, Operator Op = Operator::None>
+    using ByteVectorOpt = Field<Name, TypeByteVector, Op, true>;
 
     template <
         FixedString Name,
@@ -674,6 +720,53 @@ static ResultState decode_field(PresenceMap& pmap, ValT& value_ref, ValT& dict_r
             } else {
                 value_ref = dict_ref;
             }
+        } else if constexpr (std::is_same_v<typename FieldT::Tag, meta::TypeByteVector>) {
+            // === BYTE VECTOR ===
+            // Supports: None, Constant, Default, Copy.
+            // Note: Delta/Tail not implemented in this iteration.
+
+            if constexpr (FieldT::op == meta::Operator::Copy) {
+                bool take_from_ptr = true;
+                if constexpr (FieldT::needs_pmap_bit())
+                    take_from_ptr = pmap.next();
+
+                if (take_from_ptr) {
+                    if constexpr (FieldT::is_optional) {
+                        auto [val, state] = decode_nullable_byte_vector(ptr, end_ptr);
+                        if (!state.ok())
+                            return state;
+                        value_ref = val;
+                        ptr = state.ptr;
+                    } else {
+                        auto [val, state] = decode_byte_vector(ptr, end_ptr);
+                        if (!state.ok())
+                            return state;
+                        value_ref = val;
+                        ptr = state.ptr;
+                    }
+                    dict_ref = value_ref;
+                } else {
+                    value_ref = dict_ref;
+                }
+            } else {
+                // Operator::None or Default
+                if constexpr (FieldT::is_optional) {
+                    auto [val, state] = decode_nullable_byte_vector(ptr, end_ptr);
+                    if (!state.ok())
+                        return state;
+                    value_ref = val;
+                    ptr = state.ptr;
+                    dict_ref = val;
+                } else {
+                    auto [val, state] = decode_byte_vector(ptr, end_ptr);
+                    if (!state.ok())
+                        return state;
+                    value_ref = val;
+                    ptr = state.ptr;
+                }
+            }
+
+            return { ptr, eErrorCode::None };
         } else {
             if constexpr (FieldT::is_optional) {
                 auto [value, state] = decode_nullable_numeric<ValType>(ptr, end_ptr);
