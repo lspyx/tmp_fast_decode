@@ -283,11 +283,40 @@ namespace meta {
         }
     };
 
+    template <bool Cond, typename Head, typename... Tail>
+    struct FindHelper { };
+
+    template <typename Head, typename... Tail>
+    struct FindHelper<true, Head, Tail...> {
+        using Type = Head;
+    };
+
+    template <typename... Ts>
+    struct FindSequence;
+
+    template <>
+    struct FindSequence<> {
+        using Type = void;
+    };
+
+    template <typename Head, typename... Tail>
+    struct FindSequence<Head, Tail...> {
+        using Type = typename FindHelper<std::is_same_v<typename Head::Tag, TypeSequence>,
+            Head,
+            Tail...>::Type;
+    };
+
+    template <typename Head, typename... Tail>
+    struct FindHelper<false, Head, Tail...> {
+        using Type = typename FindSequence<Tail...>::Type;
+    };
+
     template <uint32_t TemplateId, typename... Fields>
     struct MessageTemplate {
         static constexpr uint32_t id = TemplateId;
         static constexpr size_t field_count = sizeof...(Fields);
         using FieldsTuple = std::tuple<Fields...>;
+        using SequenceTuple = typename FindSequence<Fields...>::Type;
     };
 
     template <typename Tag>
@@ -787,6 +816,46 @@ struct Schema {
     }
 };
 
+template <typename T>
+consteval void field_name_not_found() { throw "Field Name Not Found in Template"; }
+
+template <typename TupleT, meta::FixedString Name, size_t I = 0>
+consteval size_t find_field_index()
+{
+    if constexpr (I >= std::tuple_size_v<TupleT>) {
+        field_name_not_found<TupleT>();
+        return -1;
+    } else {
+        using FieldType = std::tuple_element_t<I, TupleT>;
+        if constexpr (std::string_view(FieldType::name) == std::string_view(Name)) {
+            return I;
+        } else {
+            return find_field_index<TupleT, Name, I + 1>();
+        }
+    }
+}
+
+template <typename T>
+struct get_schema_tuple_type;
+
+template <uint32_t ID, typename... F>
+struct get_schema_tuple_type<meta::MessageTemplate<ID, F...>> {
+    using type = typename meta::MessageTemplate<ID, F...>::FieldsTuple;
+};
+
+template <typename L, typename... I>
+struct get_schema_tuple_type<meta::Sequence<L, I...>> {
+    using type = typename meta::Sequence<L, I...>::ItemsTuple;
+};
+
+template <meta::FixedString Name, typename SchemaT, typename TupleT>
+constexpr decltype(auto) get(TupleT&& t)
+{
+    using SchemaTuple = typename get_schema_tuple_type<SchemaT>::type;
+    constexpr size_t Index = find_field_index<SchemaTuple, Name>();
+    return std::get<Index>(std::forward<TupleT>(t));
+}
+
 }
 
 int main()
@@ -805,13 +874,21 @@ int main()
         {
             std::cout << "--- Parsing MDFeed with Sequence ---" << std::endl;
             std::cout << "Sender: " << std::get<0>(t) << std::endl;
+            std::cout << "Sender fast::get<\"Sender\">: " << fast::get<"Sender", MDFeed>(t) << std::endl;
 
             auto& entries = std::get<1>(t);
-            std::cout << "Entries Count: " << entries.size() << std::endl;
 
+            std::cout << "Entries Count: " << entries.size() << std::endl;
             for (size_t i = 0; i < entries.size(); i++) {
                 std::cout << "  [" << i << "] Price: " << std::get<0>(entries[i])
                           << ", Size: " << std::get<1>(entries[i]) << std::endl;
+            }
+
+            auto& entries2 = fast::get<"NoEntries", MDFeed>(t);
+            std::cout << "Entries Count fast::get<\"NoEntries\">: " << entries2.size() << std::endl;
+            for (int i = 0; const auto& el : entries2) {
+                std::cout << "  [" << i++ << "] Price: " << fast::get<"Price", MDFeed::SequenceTuple>(el)
+                          << ", Size: " << fast::get<"Size", MDFeed::SequenceTuple>(el) << std::endl;
             }
         }
     };
